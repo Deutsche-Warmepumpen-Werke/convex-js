@@ -1,3 +1,4 @@
+import type { NativeResidentActivation } from "./deployApi/nativeResident.js";
 import path from "path";
 import { Context } from "../../bundler/context.js";
 import {
@@ -111,6 +112,7 @@ export type PushOptions = {
   agentDocsPointer: AgentDocsPointerMode;
   allowHumanWrite?: boolean;
   forceNodeCutover: boolean;
+  nativeResident?: NativeResidentActivation | undefined;
 };
 
 export async function runCodegen(
