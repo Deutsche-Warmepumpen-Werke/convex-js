@@ -170,7 +170,6 @@ async function pushCode(
     hasDependencies: request.nodeDependencies?.length > 0,
     dryRun: request.dryRun,
     forCodegen: request.forCodegen ?? false,
-    includeAnalysis: request.includeAnalysis ?? false,
   };
   logVerbose(`Push request summary: ${JSON.stringify(requestSummary)}`);
   const onError = (err: any) => {

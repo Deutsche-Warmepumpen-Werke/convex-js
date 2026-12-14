@@ -16,7 +16,6 @@ import {
   diffConfig,
 } from "./config.js";
 import {
-  evaluatePush,
   finishPush,
   reportPushCompleted,
   startPush,
@@ -50,11 +49,7 @@ import { typeCheckFunctionsInMode, TypeCheckMode } from "./typecheck.js";
 import { withTmpDir } from "../../bundler/fs.js";
 import { handleDebugBundlePath } from "./debugBundlePath.js";
 import { chalkStderr } from "chalk";
-import {
-  PushAnalysis,
-  StartPushRequest,
-  StartPushResponse,
-} from "./deployApi/startPush.js";
+import { StartPushRequest, StartPushResponse } from "./deployApi/startPush.js";
 import { DetailedDeploymentCredentials } from "./api.js";
 import { FinishPushDiff } from "./deployApi/finishPush.js";
 import { Reporter, Span } from "./tracing.js";
@@ -158,7 +153,6 @@ export async function runCodegen(
       configPath,
       {
         ...options,
-        pushMode: "codegen",
         deploymentName: credentials.deploymentFields?.deploymentName ?? null,
         ...(credentials.deploymentFields?.deploymentType !== undefined
           ? { deploymentType: credentials.deploymentFields.deploymentType }
@@ -301,7 +295,6 @@ async function startComponentsPushAndCodegen(
     warnOnSlowSchemaValidation: boolean;
     codegenOnlyThisComponent?: string | undefined;
     forceNodeCutover?: boolean | undefined;
-    pushMode: "codegen" | "deployment";
   },
 ): Promise<StartPushResponse | null> {
   const convexDir = await getFunctionsDirectoryPath(ctx);
@@ -513,7 +506,6 @@ async function startComponentsPushAndCodegen(
     nodeVersion: projectConfig.node.nodeVersion,
     nodeDefaultMemoryMb: projectConfig.node.defaultMemoryMb,
     forCodegen: !!options.codegenOnlyThisComponent,
-    ...(options.pushMode === "codegen" ? { includeAnalysis: true } : {}),
   };
   if (options.writePushRequest) {
     const pushRequestPath = path.resolve(options.writePushRequest);
@@ -544,105 +536,83 @@ async function startComponentsPushAndCodegen(
     );
   }
 
-  let pushAnalysis: PushAnalysis;
-  let startPushResponse: StartPushResponse | null = null;
-  if (options.pushMode === "codegen") {
-    changeSpinner("Analyzing functions for code generation...");
-    const evaluatePushResponse = await parentSpan.enterAsync(
-      "evaluatePush",
-      (span) => evaluatePush(ctx, span, startPushRequest, options),
+  const largeIndexBackfillCheck = options.largeIndexBackfillCheck;
+  if (largeIndexBackfillCheck !== "no verification") {
+    await parentSpan.enterAsync("checkForLargeIndexBackfill", (span) =>
+      checkForLargeIndexBackfill({
+        ctx,
+        span,
+        schemaEvaluation,
+        options,
+        // A dry run never blocks on a backfill, so it only reports.
+        mode: options.dryRun ? "warn" : largeIndexBackfillCheck,
+      }),
     );
-    if (evaluatePushResponse.analysis === undefined) {
-      return await ctx.crash({
+  }
+
+  const stagedValidatorDeletionCheck = options.stagedValidatorDeletionCheck;
+  if (stagedValidatorDeletionCheck !== "no verification") {
+    await parentSpan.enterAsync(
+      "checkForStagedValidatorDeletion",
+      async (span) => {
+        const response = await schemaEvaluation(span);
+        await checkForStagedValidatorDeletion({
+          ctx,
+          response,
+          askForConfirmation:
+            stagedValidatorDeletionCheck === "ask for confirmation",
+          // A dry run previews the confirmation required by a real push.
+          dryRun: options.dryRun,
+        });
+      },
+    );
+  }
+
+  // A real push evaluates the schema only when the evaluation is already
+  // paid for by the unstaging check or the pushed schema stages a validator,
+  // so `dev` pushes of ordinary schemas skip the isolate evaluation and round
+  // trip that the status report would otherwise add on every save.
+  if (
+    options.warnOnSlowSchemaValidation &&
+    (options.dryRun ||
+      stagedValidatorDeletionCheck !== "no verification" ||
+      pushStagesValidators(startPushRequest))
+  ) {
+    await parentSpan.enterAsync("checkForSlowSchemaValidation", (span) =>
+      checkForSlowSchemaValidation({
+        span,
+        schemaEvaluation,
+        dryRun: options.dryRun,
+      }),
+    );
+  }
+
+  changeSpinner("Uploading functions to Convex...");
+  const startPushResponse = await parentSpan.enterAsync("startPush", (span) =>
+    startPush(ctx, span, startPushRequest, options),
+  );
+
+  if (options.forceNodeCutover && !options.dryRun) {
+    if (startPushResponse.nodeExecutorCutoverProtocolVersion !== 1) {
+      await ctx.crash({
         exitCode: 1,
         errorType: "fatal",
         printedMessage:
-          "The target backend does not return code generation analysis from deployment preflight. Update the backend before running this version of `convex codegen`.",
+          "The target backend does not support --force-node-cutover. Remove the option or use a backend that advertises forced Node cutover protocol version 1.",
       });
     }
-    pushAnalysis = { analysis: evaluatePushResponse.analysis };
-  } else {
-    const largeIndexBackfillCheck = options.largeIndexBackfillCheck;
-    if (largeIndexBackfillCheck !== "no verification") {
-      await parentSpan.enterAsync("checkForLargeIndexBackfill", (span) =>
-        checkForLargeIndexBackfill({
-          ctx,
-          span,
-          schemaEvaluation,
-          options,
-          // A dry run never blocks on a backfill, so it only reports.
-          mode: options.dryRun ? "warn" : largeIndexBackfillCheck,
-        }),
-      );
-    }
-
-    const stagedValidatorDeletionCheck = options.stagedValidatorDeletionCheck;
-    if (stagedValidatorDeletionCheck !== "no verification") {
-      await parentSpan.enterAsync(
-        "checkForStagedValidatorDeletion",
-        async (span) => {
-          const response = await schemaEvaluation(span);
-          await checkForStagedValidatorDeletion({
-            ctx,
-            response,
-            askForConfirmation:
-              stagedValidatorDeletionCheck === "ask for confirmation",
-            // A dry run previews the confirmation required by a real push.
-            dryRun: options.dryRun,
-          });
-        },
-      );
-    }
-
-    // A real push evaluates the schema only when the evaluation is already
-    // paid for by the unstaging check or the pushed schema stages a validator,
-    // so `dev` pushes of ordinary schemas skip the isolate evaluation and round
-    // trip that the status report would otherwise add on every save.
-    if (
-      options.warnOnSlowSchemaValidation &&
-      (options.dryRun ||
-        stagedValidatorDeletionCheck !== "no verification" ||
-        pushStagesValidators(startPushRequest))
-    ) {
-      await parentSpan.enterAsync("checkForSlowSchemaValidation", (span) =>
-        checkForSlowSchemaValidation({
-          span,
-          schemaEvaluation,
-          dryRun: options.dryRun,
-        }),
-      );
-    }
-
-    changeSpinner("Uploading functions to Convex...");
-    startPushResponse = await parentSpan.enterAsync("startPush", (span) =>
-      startPush(ctx, span, startPushRequest, options),
+    logMessage(
+      chalkStderr.yellow(
+        "Warning: forced Node cutover can interrupt actions whose external effects may already have completed. Read authoritative state before retrying an interrupted action.",
+      ),
     );
-    pushAnalysis = startPushResponse;
-
-    if (options.forceNodeCutover && !options.dryRun) {
-      if (startPushResponse.nodeExecutorCutoverProtocolVersion !== 1) {
-        await ctx.crash({
-          exitCode: 1,
-          errorType: "fatal",
-          printedMessage:
-            "The target backend does not support --force-node-cutover. Remove the option or use a backend that advertises forced Node cutover protocol version 1.",
-        });
-      }
-      logMessage(
-        chalkStderr.yellow(
-          "Warning: forced Node cutover can interrupt actions whose external effects may already have completed. Read authoritative state before retrying an interrupted action.",
-        ),
-      );
-    }
   }
 
   if (options.verbose) {
     // Analysis can contain environment-derived values. Older servers can
     // also return raw environment variables in the start-push response.
-    const operation =
-      options.pushMode === "codegen" ? "evaluatePush" : "startPush";
     logMessage(
-      `${operation}: received analysis for ${Object.keys(pushAnalysis.analysis).length} components`,
+      `startPush: received analysis for ${Object.keys(startPushResponse.analysis).length} components`,
     );
   }
 
@@ -659,7 +629,7 @@ async function startComponentsPushAndCodegen(
             tmpDir,
             rootComponent,
             rootComponent,
-            pushAnalysis,
+            startPushResponse,
             components,
             options,
           );
@@ -680,7 +650,7 @@ async function startComponentsPushAndCodegen(
             tmpDir,
             rootComponent,
             directory,
-            pushAnalysis,
+            startPushResponse,
             components,
             options,
           );
@@ -768,10 +738,13 @@ export async function runComponentsPush(
   const startPushResponse = await pushSpan.enterAsync(
     "startComponentsPushAndCodegen",
     (span) =>
-      startComponentsPushAndCodegen(ctx, span, projectConfig, configPath, {
-        ...options,
-        pushMode: "deployment",
-      }),
+      startComponentsPushAndCodegen(
+        ctx,
+        span,
+        projectConfig,
+        configPath,
+        options,
+      ),
   );
   if (!startPushResponse) {
     return;

@@ -192,18 +192,6 @@ The bundler validates the annotation, emits it in module metadata, and rejects
 conflicting declarations within a bundle. Deployments without the annotation
 retain the upstream execution model.
 
-### Non-committing codegen analysis
-
-Standalone `convex codegen` requests evaluated component analysis from the
-backend's deployment preflight endpoint instead of beginning a multiphase push.
-It does not fall back to a mutating request when the backend lacks the matching
-analysis response. Development and deployment commands retain the normal push
-lifecycle.
-
-This change requires the matching backend patch. Upgrade the backend before
-distributing this CLI; roll back the CLI first if codegen must remain available
-through a rollback.
-
 ### Per-call HTTP mutation priority
 
 `ConvexHttpClient.mutation` accepts `priority: "normal" | "high"` per call. The
